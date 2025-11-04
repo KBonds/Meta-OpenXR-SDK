@@ -34,6 +34,8 @@ Copyright : Copyright (c) Meta Platforms, Inc. and its affiliates. All rights re
 #include <stdbool.h>
 #include <string.h> // for memset
 #include <unordered_map>
+#include <vector>
+#include <string>
 #include <utility>
 #include <math.h>
 #include <string>
@@ -62,6 +64,7 @@ Copyright : Copyright (c) Meta Platforms, Inc. and its affiliates. All rights re
 #include "SimpleXrInput.h"
 #include "SpatialAnchorUtilities.h"
 #include "SpatialAnchorFileHandler.h"
+#include "HexStringHelper.h"
 
 #if defined(_WIN32)
 // Favor the high performance NVIDIA or AMD GPUs
@@ -454,6 +457,7 @@ struct ovrExtensionFunctionPointers {
     PFN_xrSetSpaceComponentStatusFB xrSetSpaceComponentStatusFB = nullptr;
     PFN_xrGetSpaceComponentStatusFB xrGetSpaceComponentStatusFB = nullptr;
     PFN_xrCreateSpatialAnchorFB xrCreateSpatialAnchorFB = nullptr;
+    PFN_xrSaveSpaceFB xrSaveSpaceFB = nullptr;
     PFN_xrSaveSpacesMETA xrSaveSpacesMETA = nullptr;
     PFN_xrEraseSpacesMETA xrEraseSpacesMETA = nullptr;
     PFN_xrQuerySpacesFB xrQuerySpacesFB = nullptr;
@@ -752,6 +756,12 @@ void ovrApp::HandleXrEvents() {
                     }
                 }
             } break;
+            case XR_TYPE_EVENT_DATA_SPACE_SAVE_COMPLETE_FB: {
+                ALOGV("xrPollEvent: received XR_TYPE_EVENT_DATA_SPACE_SAVE_COMPLETE_FB");
+                const XrEventDataSpaceSaveCompleteFB* saveCompleteResult =
+                        (XrEventDataSpaceSaveCompleteFB*)(baseEventHeader);
+                ALOGV("Save anchor space completed - id:%lu, result:%d", saveCompleteResult->requestId, saveCompleteResult->result);
+            } break;
             case XR_TYPE_EVENT_DATA_SPATIAL_ANCHOR_CREATE_COMPLETE_FB: {
                 ALOGV("xrPollEvent: received XR_TYPE_EVENT_DATA_SPATIAL_ANCHOR_CREATE_COMPLETE_FB");
                 const XrEventDataSpatialAnchorCreateCompleteFB* createAnchorResult =
@@ -780,6 +790,17 @@ void ovrApp::HandleXrEvents() {
                     XrAsyncRequestIdFB requestId;
                     FunPtrs.xrSetSpaceComponentStatusFB(space, &request, &requestId);
                 }
+
+                XrSpaceSaveInfoFB saveInfo{XR_TYPE_SPACE_SAVE_INFO_FB};
+                saveInfo.space = space;
+                saveInfo.location = XR_SPACE_STORAGE_LOCATION_LOCAL_FB;
+                saveInfo.persistenceMode = XR_SPACE_PERSISTENCE_MODE_INDEFINITE_FB;
+                XrAsyncRequestIdFB saveRequestId{};
+                FunPtrs.xrSaveSpaceFB(Session, &saveInfo, &saveRequestId);
+
+                std::string newUuid = HexStringHelper::UuidToHexString(createAnchorResult->uuid);
+                ALOGV("SaveAnchor started - uuid: %s, requestId: %lu",
+                      newUuid.c_str(), saveRequestId);
 
                 ALOGV(
                     "Number of anchors after calling PlaceAnchor: %zu",
@@ -1197,11 +1218,38 @@ static Posef OvrFromXr(const XrPosef& p) {
 
 static void DiscoverAnchors(ovrApp& app) {
     ALOGV("DiscoverAnchors");
-    XrSpaceDiscoveryInfoMETA info = {XR_TYPE_SPACE_DISCOVERY_INFO_META};
-    info.filters = nullptr;
-    info.filters = 0;
-    XrAsyncRequestIdFB requestId;
-    OXR(app.FunPtrs.xrDiscoverSpacesMETA(app.Session, &info, &requestId));
+//    XrSpaceDiscoveryInfoMETA info = {XR_TYPE_SPACE_DISCOVERY_INFO_META};
+//    info.filters = nullptr;
+//    info.filters = 0;
+//    XrAsyncRequestIdFB requestId;
+//    OXR(app.FunPtrs.xrDiscoverSpacesMETA(app.Session, &info, &requestId));
+
+    // TODO: In order to reproduce the issue, run this once and create an anchor,
+    //  copy the anchor's uuid into here, then clear all spatial data
+    //  on your Quest and restart the app.
+    XrUuidEXT testGuid{};
+    HexStringHelper::HexStringToUuid("00000000-0000-0000-0000-000000000000", testGuid);
+    std::vector<XrUuidEXT> uuids = {}; // TODO: add testGuid to here once you've given it a value
+    if(uuids.empty()){
+        return;
+    }
+
+    XrSpaceQueryInfoFB queryInfo{XR_TYPE_SPACE_QUERY_INFO_FB};
+    queryInfo.queryAction = XR_SPACE_QUERY_ACTION_LOAD_FB;
+    queryInfo.maxResultCount = 100;
+    queryInfo.timeout = XR_INFINITE_DURATION;
+
+    XrSpaceStorageLocationFilterInfoFB storageFilter{XR_TYPE_SPACE_STORAGE_LOCATION_FILTER_INFO_FB};
+    storageFilter.location = XR_SPACE_STORAGE_LOCATION_LOCAL_FB;
+    XrSpaceUuidFilterInfoFB uuidFilter{XR_TYPE_SPACE_UUID_FILTER_INFO_FB};
+    uuidFilter.uuidCount = uuids.size();
+    uuidFilter.uuids = const_cast<XrUuidEXT*>(uuids.data());
+    uuidFilter.next = &storageFilter;
+
+    queryInfo.filter = reinterpret_cast<XrSpaceFilterInfoBaseHeaderFB*>(&uuidFilter);
+    auto& queryInfoHeader = reinterpret_cast<XrSpaceQueryInfoBaseHeaderFB&>(queryInfo);
+    XrAsyncRequestIdFB requestId{};
+    OXR(app.FunPtrs.xrQuerySpacesFB(app.Session, &queryInfoHeader, &requestId));
 }
 
 static void DownloadAnchors(ovrApp& app) {
@@ -1435,6 +1483,8 @@ int main() {
         XR_FB_PASSTHROUGH_EXTENSION_NAME,
         XR_FB_SPATIAL_ENTITY_EXTENSION_NAME,
         XR_FB_SPATIAL_ENTITY_QUERY_EXTENSION_NAME,
+        XR_FB_SPATIAL_ENTITY_STORAGE_EXTENSION_NAME,
+        XR_FB_SPATIAL_ENTITY_STORAGE_BATCH_EXTENSION_NAME,
         XR_META_SPATIAL_ENTITY_DISCOVERY_EXTENSION_NAME,
         XR_META_SPATIAL_ENTITY_PERSISTENCE_EXTENSION_NAME};
     const uint32_t numRequiredExtensions = requiredExtensionNames.size();
@@ -1874,6 +1924,8 @@ int main() {
         instance,
         "xrSetSpaceComponentStatusFB",
         (PFN_xrVoidFunction*)(&app.FunPtrs.xrSetSpaceComponentStatusFB)));
+    OXR(xrGetInstanceProcAddr(
+            instance, "xrSaveSpaceFB", (PFN_xrVoidFunction*)(&app.FunPtrs.xrSaveSpaceFB)));
     OXR(xrGetInstanceProcAddr(
         instance, "xrSaveSpacesMETA", (PFN_xrVoidFunction*)(&app.FunPtrs.xrSaveSpacesMETA)));
     OXR(xrGetInstanceProcAddr(
